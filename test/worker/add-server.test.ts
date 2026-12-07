@@ -3,16 +3,17 @@
 // is still created — the happy path with a live SSH server is covered by the
 // integration test).
 import { beforeAll, describe, expect, it } from 'vitest';
-import { createMcpToken, login, mcpCall, mcpInit, mcpList } from '../helpers';
+import { api, createMcpToken, login, mcpCall, mcpInit, mcpList, type Auth } from '../helpers';
 import { TOOL_NAMES } from '../../src/mcp/tools';
 
+let auth: Auth;
 let token: string;
 let sid: string;
 let n = 0;
 const uniq = () => `addsrv-${++n}-${Date.now()}`;
 
 beforeAll(async () => {
-  const auth = await login();
+  auth = await login();
   ({ token } = await createMcpToken(auth));
   sid = await mcpInit(token);
 });
@@ -83,5 +84,22 @@ describe('add_server tool', () => {
     expect(r.isError).toBe(false);
     expect(r.data.auto_approve).toBe('all');
     expect(r.data.policy_mode).toBe('modify');
+  });
+
+  it('reports an idle server as "ssh disconnected now", not "disconnected"', async () => {
+    // A server created via the dashboard never connects, so its stored
+    // status stays "disconnected" (idle). Agents must see that the SSH
+    // session is idle, not that the server is down.
+    const name = uniq();
+    const created = await api(auth, 'POST', '/servers', { name, host: '192.0.2.10', port: 22, username: 'root', allow_root: true, auth_method: 'password', password: 'x' });
+    expect(created.status).toBe(201);
+    const list = await mcpCall(token, sid, 'list_servers');
+    const found = list.data.find((x: { name: string }) => x.name === name);
+    expect(found).toBeDefined();
+    expect(found.status).toBe('ssh disconnected now');
+    const st = await mcpCall(token, sid, 'get_server_status', { server: name });
+    expect(st.isError).toBe(false);
+    expect(st.data.status).toBe('ssh disconnected now');
+    expect(st.data.connected).toBe(false);
   });
 });

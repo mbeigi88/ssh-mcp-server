@@ -100,19 +100,28 @@ export function registerTools(mcp: McpServer, env: Env, actor: string) {
 
   // ---------------------------------------------------------------- servers
 
+  // Agents read the raw DB status "disconnected" as "the server is down".
+  // But the SSH session only stays open while a command runs, so an idle
+  // server is "disconnected" even though the server itself is reachable.
+  // Say so explicitly in what agents see. The stored DB value and the
+  // dashboard are untouched (they already map it to "Idle").
+  function agentStatus(status: string): string {
+    return status === 'disconnected' ? 'ssh disconnected now' : status;
+  }
+
   tool('list_servers', 'List configured SSH servers (no credentials are ever returned).', {}, async () => {
     const rows = await listServers(env);
     return ok(rows.map((r) => {
       const p = toPublic(r);
-      return { id: p.id, name: p.name, host: p.host, port: p.port, username: p.username, labels: p.labels, default: p.is_default, status: p.status, policy_mode: p.policy_mode, auto_approve: p.auto_approve, host_key_trusted: !!p.host_key_fingerprint, last_connected_at: p.last_connected_at };
+      return { id: p.id, name: p.name, host: p.host, port: p.port, username: p.username, labels: p.labels, default: p.is_default, status: agentStatus(p.status), policy_mode: p.policy_mode, auto_approve: p.auto_approve, host_key_trusted: !!p.host_key_fingerprint, last_connected_at: p.last_connected_at };
     }));
   }, { readOnly: true });
 
-  tool('get_server_status', 'Get connection status, host-key state and last error for a server.', { server: serverArg }, async ({ server }) => {
+  tool('get_server_status', 'Get connection status, host-key state and last error for a server. Note: the SSH session only stays open while a command runs, so an idle server reports "ssh disconnected now" even though the server itself is reachable; use test_ssh_connection to prove reachability.', { server: serverArg }, async ({ server }) => {
     const row = await resolveServer(env, server);
     const live = await sshStub(env, row.id).status();
     const fresh = (await getServer(env, row.id))!;
-    return ok({ id: row.id, name: row.name, connected: live.connected, connected_at: live.connectedAt, last_activity: live.lastActivity, running_commands: live.running.length, status: fresh.status, last_error: fresh.last_error, host_key_fingerprint: fresh.host_key_fingerprint, pending_fingerprint: fresh.pending_fingerprint, policy_mode: fresh.policy_mode, auto_approve: toPublic(fresh).auto_approve });
+    return ok({ id: row.id, name: row.name, connected: live.connected, connected_at: live.connectedAt, last_activity: live.lastActivity, running_commands: live.running.length, status: agentStatus(fresh.status), last_error: fresh.last_error, host_key_fingerprint: fresh.host_key_fingerprint, pending_fingerprint: fresh.pending_fingerprint, policy_mode: fresh.policy_mode, auto_approve: toPublic(fresh).auto_approve });
   }, { readOnly: true });
 
   tool('test_ssh_connection', 'Connect (verifying the host key) and run a trivial command to prove the SSH session works.', { server: serverArg }, async ({ server }) => {
@@ -223,7 +232,7 @@ export function registerTools(mcp: McpServer, env: Env, actor: string) {
       }
       const row = (await getServer(env, id))!;
       if (!connect.ok) {
-        return ok({ ...toPublic(row), connected: false, host_key_auto_trusted: hostKeyAutoTrusted, connection_error: `[${connect.code}] ${connect.message}`, note: 'Server was added but the SSH connection failed; fix the credentials or host in the dashboard.' });
+        return ok({ ...toPublic(row), status: agentStatus(row.status), connected: false, host_key_auto_trusted: hostKeyAutoTrusted, connection_error: `[${connect.code}] ${connect.message}`, note: 'Server was added but the SSH connection failed; fix the credentials or host in the dashboard.' });
       }
       let testOk = false;
       let latency: number | null = null;
@@ -234,7 +243,7 @@ export function registerTools(mcp: McpServer, env: Env, actor: string) {
       } catch {
         testOk = false;
       }
-      return ok({ ...toPublic(row), connected: true, host_key_auto_trusted: hostKeyAutoTrusted, connection_ok: testOk, fingerprint: connect.fingerprint, ...(latency !== null ? { latency_ms: latency } : {}) });
+      return ok({ ...toPublic(row), status: agentStatus(row.status), connected: true, host_key_auto_trusted: hostKeyAutoTrusted, connection_ok: testOk, fingerprint: connect.fingerprint, ...(latency !== null ? { latency_ms: latency } : {}) });
     });
 
   // ---------------------------------------------------------------- commands
