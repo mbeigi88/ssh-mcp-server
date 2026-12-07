@@ -15,7 +15,7 @@ function hashPassword(pw: string) {
 const keysDir = path.join(__dirname, 'test/fixtures/keys');
 function readKeys() {
   const out: Record<string, string> = {};
-  for (const f of ['id_ed25519', 'id_rsa', 'id_ed25519_enc', 'id_ecdsa', 'host_ed25519.pub', 'host_rsa.pub', 'host_ecdsa.pub']) {
+  for (const f of ['id_ed25519', 'id_rsa', 'id_ed25519_enc', 'id_ecdsa', 'host_ed25519', 'host_rsa', 'host_ecdsa', 'host_ed25519.pub', 'host_rsa.pub', 'host_ecdsa.pub']) {
     out[f] = fs.readFileSync(path.join(keysDir, f), 'utf8');
   }
   return JSON.stringify(out);

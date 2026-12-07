@@ -1,15 +1,26 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import type { Env } from '../env';
-import { getServer, getSettings, listServers, resolveServer, toPublic, UserError, type ServerRow } from '../lib/db';
+import { audit, encryptCredentials, getServer, getSettings, listServers, randomId, resolveServer, toPublic, UserError, type ServerRow } from '../lib/db';
 import { shQuote, validateContainerRef, validateRemotePath, validateServiceName } from '../lib/quote';
 import { checkFileOp, deleteFile, execOn, runCommand, sshStub, type OpOutcome } from '../services/ops';
 import type { StoredExecResult } from '../do/ssh-session';
-import type { AutoApproval } from '../lib/auto-approve';
+import { isAllConfirmText, type AutoApproval, type AutoApproveLevel } from '../lib/auto-approve';
+import { formatZodError, serverCreateSchema } from '../lib/validation';
+import { checkPrivateKey } from '../ssh/client';
 
 export const MAX_TOOL_TEXT = 200_000;
 const MAX_FILE_CHUNK = 1024 * 1024; // read_file / download_file per call
 const MAX_WRITE = 5 * 1024 * 1024;
+
+/** Access levels the AI offers the user when adding a server. */
+export const ACCESS_LEVELS = {
+  everything: { policy_mode: 'modify', auto_approve: 'all' },
+  safe: { policy_mode: 'modify', auto_approve: 'safe' },
+  standard: { policy_mode: 'modify', auto_approve: 'off' },
+  read_only: { policy_mode: 'read_only', auto_approve: 'off' },
+} as const;
+export type AccessLevel = keyof typeof ACCESS_LEVELS;
 
 type ToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: boolean; structuredContent?: Record<string, unknown> };
 
@@ -119,6 +130,112 @@ export function registerTools(mcp: McpServer, env: Env, actor: string) {
     for (const line of r.stdout.split('\n')) { const i = line.indexOf('='); if (i > 0) info[line.slice(0, i)] = line.slice(i + 1); }
     return ok(info);
   }, { readOnly: true });
+
+  tool('add_server',
+    'Add a new SSH server (same fields as the dashboard "Add server" form) and set it up automatically: the host key is captured and trusted on first connect, then a test command proves the connection works. Ask the user which access level they want before calling: "everything" (full access, destructive commands run without confirmation), "safe" (destructive commands run except catastrophic ones), "standard" (destructive commands need human confirmation), or "read_only" (only read commands run). For "everything" the user must also type the confirmation word (CONFIRM or تأیید) — pass it as access_confirm. Provide exactly one of password / private_key. This tool can only ADD servers; it cannot delete or remove one.',
+    {
+      name: z.string().trim().min(1).max(64).describe('Server name (must be unique).'),
+      host: z.string().trim().min(1).max(253).describe('Hostname or IP address.'),
+      port: z.number().int().min(1).max(65535).default(22).describe('SSH port (default 22).'),
+      username: z.string().trim().min(1).max(64).default('root').describe('SSH username (default root; root login is allowed automatically).'),
+      password: z.string().max(1024).optional().describe('Password for password authentication. Provide exactly one of password / private_key.'),
+      private_key: z.string().max(16384).optional().describe('PEM / OpenSSH private key for key authentication. Provide exactly one of password / private_key.'),
+      passphrase: z.string().max(1024).optional().describe('Passphrase for an encrypted private key.'),
+      access: z.enum(['everything', 'safe', 'standard', 'read_only']).default('standard').describe('Access level. Ask the user which one they want.'),
+      access_confirm: z.string().max(32).optional().describe('Confirmation word (CONFIRM or تأیید). Required when access is "everything".'),
+      is_default: z.boolean().default(false).describe('Make this the default server.'),
+      labels: z.array(z.string().trim().min(1).max(32)).max(20).default([]).describe('Labels for the server.'),
+      allow_sudo_install: z.boolean().default(false).describe('Allow sudo package installs on this server.'),
+    },
+    async (a) => {
+      const hasPassword = !!a.password;
+      const hasKey = !!a.private_key;
+      if (hasPassword === hasKey) return fail('provide exactly one of password / private_key');
+      const authMethod = hasKey ? 'key' : 'password';
+      const level = ACCESS_LEVELS[a.access];
+      const autoApprove: AutoApproveLevel = level.auto_approve;
+      if (autoApprove === 'all' && !isAllConfirmText(a.access_confirm)) {
+        return fail('enabling access "everything" requires the user to type the confirmation word (CONFIRM / تأیید) — pass it as access_confirm');
+      }
+      // Reuse the dashboard's validation (same rules, same error messages).
+      const parsed = serverCreateSchema.safeParse({
+        name: a.name,
+        host: a.host,
+        port: a.port,
+        username: a.username,
+        auth_method: authMethod,
+        password: a.password,
+        private_key: a.private_key,
+        passphrase: a.passphrase,
+        labels: a.labels,
+        is_default: a.is_default,
+        allow_root: a.username === 'root',
+        policy_mode: level.policy_mode,
+        allow_sudo_install: a.allow_sudo_install,
+        auto_approve: autoApprove,
+        auto_approve_confirm: a.access_confirm,
+      });
+      if (!parsed.success) return fail(formatZodError(parsed.error));
+      const b = parsed.data;
+      if (b.auth_method === 'key' && b.private_key) {
+        try { checkPrivateKey(b.private_key, b.passphrase || undefined); } catch (e) { return fail((e as Error).message); }
+      }
+      const id = randomId('srv_');
+      const now = Date.now();
+      const creds = b.auth_method === 'password' ? { password: b.password } : { privateKey: b.private_key, passphrase: b.passphrase || undefined };
+      const blob = await encryptCredentials(env, id, creds);
+      const stmts = [];
+      if (b.is_default) stmts.push(env.DB.prepare('UPDATE servers SET is_default = 0'));
+      stmts.push(
+        env.DB.prepare(
+          `INSERT INTO servers (id, name, host, port, username, auth_method, cred_ciphertext, cred_iv, cred_key_version, has_password, has_private_key, has_passphrase,
+            host_key_fingerprint, labels, is_default, allow_root, policy_mode, allow_sudo_install, auto_approve, status, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'disconnected', ?, ?)`,
+        ).bind(
+          id, b.name, b.host, b.port, b.username, b.auth_method, blob.ciphertext, blob.iv, blob.keyVersion,
+          creds.password ? 1 : 0, creds.privateKey ? 1 : 0, creds.passphrase ? 1 : 0,
+          null, JSON.stringify(b.labels), b.is_default ? 1 : 0, b.allow_root ? 1 : 0, b.policy_mode, b.allow_sudo_install ? 1 : 0, autoApprove, now, now,
+        ),
+      );
+      try {
+        await env.DB.batch(stmts);
+      } catch (e) {
+        if (/UNIQUE/i.test((e as Error).message)) return fail('a server with this name already exists');
+        throw e;
+      }
+      const count = await env.DB.prepare('SELECT COUNT(*) AS n FROM servers').first<{ n: number }>();
+      if (count?.n === 1) await env.DB.prepare('UPDATE servers SET is_default = 1 WHERE id = ?').bind(id).run();
+      await audit(env, { actor, action: 'server.create', server_id: id, detail: { name: b.name, host: b.host, port: b.port, username: b.username, auth_method: b.auth_method, auto_approve: autoApprove, via: 'mcp:add_server' } });
+
+      // Auto SSH key setup: connect once to capture the host key, trust it, reconnect.
+      let hostKeyAutoTrusted = false;
+      let connect = await sshStub(env, id).openSession(id);
+      if (!connect.ok && connect.code === 'HOSTKEY_UNKNOWN' && connect.fingerprint) {
+        const fresh = await getServer(env, id);
+        if (fresh?.pending_fingerprint === connect.fingerprint) {
+          await env.DB.prepare("UPDATE servers SET host_key_fingerprint = pending_fingerprint, host_key_algo = pending_fingerprint_algo, pending_fingerprint = NULL, pending_fingerprint_algo = NULL, status = 'disconnected', last_error = NULL, updated_at = ? WHERE id = ?")
+            .bind(Date.now(), id)
+            .run();
+          await audit(env, { actor, action: 'hostkey.approve', server_id: id, detail: { fingerprint: connect.fingerprint, algo: connect.algo, via: 'mcp:add_server:auto' } });
+          hostKeyAutoTrusted = true;
+          connect = await sshStub(env, id).openSession(id);
+        }
+      }
+      const row = (await getServer(env, id))!;
+      if (!connect.ok) {
+        return ok({ ...toPublic(row), connected: false, host_key_auto_trusted: hostKeyAutoTrusted, connection_error: `[${connect.code}] ${connect.message}`, note: 'Server was added but the SSH connection failed; fix the credentials or host in the dashboard.' });
+      }
+      let testOk = false;
+      let latency: number | null = null;
+      try {
+        const test = await readCmd(env, actor, row, 'echo ok', 15);
+        testOk = test.stdout.trim() === 'ok';
+        latency = test.durationMs;
+      } catch {
+        testOk = false;
+      }
+      return ok({ ...toPublic(row), connected: true, host_key_auto_trusted: hostKeyAutoTrusted, connection_ok: testOk, fingerprint: connect.fingerprint, ...(latency !== null ? { latency_ms: latency } : {}) });
+    });
 
   // ---------------------------------------------------------------- commands
 
@@ -385,7 +502,7 @@ function bytesToB64(u: Uint8Array): string {
 }
 
 export const TOOL_NAMES = [
-  'list_servers', 'get_server_status', 'test_ssh_connection', 'get_server_info', 'execute_command', 'execute_commands', 'get_command_result',
+  'list_servers', 'get_server_status', 'test_ssh_connection', 'get_server_info', 'add_server', 'execute_command', 'execute_commands', 'get_command_result',
   'list_directory', 'read_file', 'write_file', 'upload_file', 'download_file', 'create_directory', 'rename_file', 'delete_file',
   'get_cpu_usage', 'get_memory_usage', 'get_disk_usage', 'get_system_uptime', 'get_running_processes', 'get_network_interfaces',
   'get_service_status', 'docker_ps', 'docker_logs', 'docker_inspect',

@@ -60,9 +60,10 @@ Now just ask: *"Check if my website's server is healthy"* or *"Which Docker cont
 
 ## What can the AI do?
 
-25 tools, including: run commands, read and write files, upload and download, check CPU / memory / disk usage,
+26 tools, including: add a new server (it asks you for the access level and sets up the SSH host key automatically),
+run commands, read and write files, upload and download, check CPU / memory / disk usage,
 list processes, check services (systemd), and list, inspect and read logs of Docker containers.
-It can work with several servers — just say which one.
+It can work with several servers — just say which one. The AI can add servers but never delete one.
 
 ## Is it safe?
 
